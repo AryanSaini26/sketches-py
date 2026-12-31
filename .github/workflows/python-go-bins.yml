@@ -1,0 +1,85 @@
+name: Check DDSketch Python and Go interchange
+on:
+  push:
+    branches: [check/python-go-bins]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: 74869ed590a2044e7b34aabd86e5dbd110f67756
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.27.x'
+          cache: false
+      - name: Run all Python tests
+        run: |
+          python -m pip install 'setuptools<81' setuptools_scm==8.3.1 wheel six 'numpy<2.3' 'pytest<9' protobuf==5.29.6
+          python setup.py egg_info
+          python -m pytest -q
+      - uses: actions/checkout@v6
+        with:
+          repository: DataDog/sketches-go
+          ref: 5e1fce3d0df8ec9e77918c9a2c43c5c3936fbc0e
+          path: go-sketches
+          persist-credentials: false
+      - name: Merge in Go and send sparse counts back to Python
+        run: |
+          cat > "$RUNNER_TEMP/bridge.go" <<'GO'
+          package main
+          import (
+              "io"
+              "os"
+              "fmt"
+              "github.com/DataDog/sketches-go/ddsketch"
+              "github.com/DataDog/sketches-go/ddsketch/pb/sketchpb"
+              "google.golang.org/protobuf/proto"
+          )
+          func check(err error) { if err != nil { panic(err) } }
+          func main() {
+              var msg sketchpb.DDSketch
+              b, err := io.ReadAll(os.Stdin)
+              check(err)
+              check(proto.Unmarshal(b, &msg))
+              s, err := ddsketch.FromProto(&msg)
+              check(err)
+              ref, err := ddsketch.NewDefaultDDSketch(.01)
+              check(err)
+              check(ref.MergeWith(s))
+              median, err := ref.GetValueAtQuantile(.5)
+              check(err)
+              fmt.Fprintln(os.Stderr, "Go count", ref.GetCount(), "median", median)
+              if ref.GetCount() == 1 && median != 0 && (median < 99 || median > 101) {panic("median outside 1%")}
+              data, err := proto.Marshal(ref.ToProto())
+              check(err)
+              _, err = os.Stdout.Write(data)
+              check(err)
+          }
+          GO
+          (cd go-sketches && go build -o "$RUNNER_TEMP/bridge" "$RUNNER_TEMP/bridge.go")
+          python - <<'PY'
+          import math, os, subprocess
+          from ddsketch import DDSketch
+          from ddsketch.pb.proto import DDSketchProto, pb
+          values = [math.exp(i/100-10) for i in range(2001)]
+          for xs in [[100], [-100,-20,-1,0,1,5,100], [(-1)**i * v for i,v in enumerate(values)], values, [0]]:
+              s = DDSketch(.01)
+              for x in xs:
+                  s.add(x)
+              msg = DDSketchProto.to_proto(s, use_floor_indices=True)
+              data = subprocess.check_output([os.environ['RUNNER_TEMP']+'/bridge'],input=msg.SerializeToString())
+              back = DDSketchProto.from_proto(pb.DDSketch.FromString(data),use_floor_indices=True)
+              assert s.count == back.count == len(xs)
+              for i in range(101):
+                  assert math.isclose(s.get_quantile_value(i/100),back.get_quantile_value(i/100),rel_tol=1e-10)
+              print('101 round-trip quantiles matched for',len(xs),'samples')
+          PY
